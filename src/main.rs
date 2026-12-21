@@ -1,18 +1,31 @@
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::Child;
-use tokio::signal;
-use tokio::time::interval;
 use tokio::io::AsyncReadExt;
 use tokio::pin;
-use tracing::{info, error};
-use tracing_subscriber;
+use tokio::process::Child;
+use tokio::signal;
+#[cfg(unix)]
+use tokio::signal::unix::{signal as unix_signal, SignalKind};
+use tokio::time::interval;
+use tracing::{error, info, warn};
+
+fn load_ignored_apps() -> Vec<String> {
+    std::env::var("IGNORED_APPS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-    .without_time()
-    .init();
+    tracing_subscriber::fmt().without_time().init();
+
+    let ignored_apps = load_ignored_apps();
+    if !ignored_apps.is_empty() {
+        info!("Ignoring apps: {:?}", ignored_apps);
+    }
 
     info!("audio-inhibitd starting...");
 
@@ -21,16 +34,34 @@ async fn main() -> anyhow::Result<()> {
     let ctrl_c = signal::ctrl_c();
     pin!(ctrl_c);
 
+    #[cfg(unix)]
+    let mut sigterm = unix_signal(SignalKind::terminate())?;
+
     let mut prev_apps: Vec<String> = Vec::new();
 
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                match is_audio_playing().await {
+                // Reap inhibitor if it exited unexpectedly so it can be respawned.
+                if let Some(child) = inhibitor.as_mut() {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            warn!("Inhibitor exited unexpectedly with status: {}", status);
+                            inhibitor = None;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            error!("Failed to check inhibitor status: {}", e);
+                            inhibitor = None;
+                        }
+                    }
+                }
+
+                match is_audio_playing(&ignored_apps).await {
                     Ok((true, apps)) => {
                         if apps != prev_apps {
                             info!("Uncorked apps: {:?}", apps);
-                            prev_apps = apps.clone();
+                            prev_apps = apps;
                         }
 
                         if inhibitor.is_none() {
@@ -58,7 +89,14 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             _ = &mut ctrl_c => {
-                info!("Received Ctrl-C - cleaning up and exiting");
+                info!("Received SIGINT - cleaning up and exiting");
+                if let Err(e) = kill_inhibitor(&mut inhibitor).await {
+                    error!("Error killing inhibitor during shutdown: {}", e);
+                }
+                break;
+            }
+            _ = sigterm.recv(), if cfg!(unix) => {
+                info!("Received SIGTERM - cleaning up and exiting");
                 if let Err(e) = kill_inhibitor(&mut inhibitor).await {
                     error!("Error killing inhibitor during shutdown: {}", e);
                 }
@@ -71,7 +109,7 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn is_audio_playing() -> anyhow::Result<(bool, Vec<String>)> {
+async fn is_audio_playing(ignored_apps: &[String]) -> anyhow::Result<(bool, Vec<String>)> {
     let mut cmd = tokio::process::Command::new("pactl");
     cmd.arg("list").arg("sink-inputs");
     cmd.stdout(Stdio::piped());
@@ -87,23 +125,29 @@ async fn is_audio_playing() -> anyhow::Result<(bool, Vec<String>)> {
 
     // Split into sink input sections
     for block in buf.split("\n\n").filter(|b| b.contains("Sink Input #")) {
-        let corked = block
+        let uncorked = block
             .lines()
             .find(|line| line.trim_start().starts_with("Corked:"))
             .map(|line| line.contains("no"))
             .unwrap_or(false);
 
-        if corked {
+        if uncorked {
             if let Some(bin_line) = block
                 .lines()
                 .find(|line| line.trim_start().starts_with("application.process.binary ="))
             {
                 if let Some(name) = bin_line.split('"').nth(1) {
-                    active_apps.push(name.to_string());
+                    let name_lower = name.to_ascii_lowercase();
+                    if !ignored_apps.iter().any(|ignored| ignored == &name_lower) {
+                        active_apps.push(name.to_string());
+                    }
                 }
             }
         }
     }
+
+    active_apps.sort();
+    active_apps.dedup();
 
     Ok((!active_apps.is_empty(), active_apps))
 }
@@ -124,19 +168,13 @@ async fn spawn_inhibitor_process() -> anyhow::Result<Child> {
 }
 
 async fn kill_inhibitor(inhibitor: &mut Option<Child>) -> anyhow::Result<()> {
-    if let Some(child) = inhibitor.as_mut() {
-        match child.kill().await {
-            Ok(_) => {
-                *inhibitor = None;
-                Ok(())
-            }
-            Err(e) => {
-                error!("Error killing child: {}", e);
-                *inhibitor = None;
-                Ok(())
-            }
+    if let Some(mut child) = inhibitor.take() {
+        if let Err(e) = child.kill().await {
+            error!("Error killing child: {}", e);
         }
-    } else {
-        Ok(())
+        if let Err(e) = child.wait().await {
+            error!("Error reaping child: {}", e);
+        }
     }
+    Ok(())
 }
